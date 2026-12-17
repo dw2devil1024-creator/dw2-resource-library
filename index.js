@@ -1,12 +1,12 @@
 /**
- * DW2 · Resource Library v1.0.3 | S.A. · DW2
+ * DW2 · Resource Library v1.0.4 | S.A. · DW2
  * Optional non-destructive selector enhancement for TT/ST.
  * Independent implementation. No third-party resource organizer source code reused.
  */
 import {
   VERSION, STORE_KEY, CATEGORIES, createEmptyState, normalizeState,
   ensureResource, sourceFromSelect, groupOptions, managerGroups, optionsForSelect, assignmentKey, migrateWorldAssignments, migrateLegacyWorldFolders, migrateNamedResourceAssignments, suppressAutoGroup, unsuppressAutoGroup, planSmartGroups, applySmartGroups, characterLinkedWorld
-} from './resource-core.js';
+} from './resource-core.js?v=1.0.4';
 import { createGlobalWorldGrouping } from './global-world-groups.js';
 import {createPresetParameterFold} from './preset-parameter-fold.js';
 import {createPromptFolders} from './preset-prompt-folders.js?v=1.0.0';
@@ -805,6 +805,54 @@ function onDOMChange(records){
   if(alive && state.parameterFoldEnabled && records.some(r=>[...r.addedNodes].some(n=>n.nodeType===1&&(n.id==='range_block_openai'||n.querySelector?.('#range_block_openai'))))) parameterFold?.sync();
   if(shouldMount)queueMicrotask(()=>{if(alive){mountMenu();mountSettings()}});
 }
+
+// TT 2.3 uses the coordinator; TT 2.5 uses the chat surface refresh.
+// Resolve by actual capability, not UI version strings. All saves remain native.
+async function refreshSavedRegex(loadHost,loadLegacy,valid){
+  if(!valid())return 'cancelled';
+  const host=await loadHost();
+  if(!valid())return 'cancelled';
+  if(typeof host.getCurrentChatId==='function'&&!host.getCurrentChatId())return 'no-chat';
+  if(typeof host.refreshChatContent==='function'){
+    const initial=host.getCurrentChatId?.();
+    if(!initial)return 'no-chat';
+    await host.refreshChatContent();
+    if(!valid()||host.getCurrentChatId?.()!==initial)return 'changed';
+    await host.eventSource.emit(host.event_types.CHAT_CHANGED,initial);
+    if(valid()&&host.getCurrentChatId?.()===initial&&host.this_chid!==undefined&&host.characters?.[Number(host.this_chid)]){
+      await host.eventSource.emit(host.event_types.CHAT_LOADED,{
+        detail:{id:host.this_chid,character:host.characters[Number(host.this_chid)]}
+      });
+    }
+    return 'surface';
+  }
+  const legacy=await loadLegacy();
+  if(!valid())return 'cancelled';
+  const coordinator=legacy.getRegexRefreshCoordinator?.();
+  if(typeof coordinator?.requestFlush!=='function')throw new Error('未找到兼容的正则刷新接口');
+  coordinator.requestFlush({debounceMs:0});
+  return 'legacy';
+}
+let regexRefreshTimer=0,regexRefreshChain=Promise.resolve();
+function requestRegexChatRefresh(){
+  if(!alive)return;
+  clearTimeout(regexRefreshTimer);
+  const epoch=enableEpoch;
+  const valid=()=>alive&&enableEpoch===epoch;
+  regexRefreshTimer=setTimeout(()=>{
+    regexRefreshTimer=0;
+    regexRefreshChain=regexRefreshChain.catch(()=>{}).then(()=>refreshSavedRegex(
+      ()=>import('/script.js'),
+      ()=>import('/scripts/tauri/perf/regex-refresh-coordinator.js'),
+      valid
+    )).catch(error=>{
+      if(!valid())return;
+      console.warn('[DW2 Resource Library] Regex display refresh failed',error);
+      notify('正则已保存，但当前聊天显示刷新失败；重新进入聊天即可更新。','warning');
+    });
+  },500);
+}
+
 function start(){
   if(alive)return;
   alive=true;warnedAboutLegacyWorlds=false;warnedAboutLegacyResources.clear();loadData();mergeWorldBookFolders();
@@ -813,9 +861,7 @@ function start(){
     getState:()=>state,save:()=>saveData(),context:nativeContext,
     nativeRegex:{
       getScriptsByType,saveScriptsByType,SCRIPT_TYPES,
-      requestChatRefresh:()=>import('../../tauri/perf/regex-refresh-coordinator.js')
-        .then(mod=>mod.getRegexRefreshCoordinator?.()?.requestFlush?.({debounceMs:500}))
-        .catch(()=>{})
+      requestChatRefresh:requestRegexChatRefresh
     }
   });
   promptFolders=createPromptFolders({
@@ -899,6 +945,7 @@ export function onDisable(){
   ++enableEpoch;
   if(!alive && !startPromise)return;
   alive=false;
+  clearTimeout(regexRefreshTimer);regexRefreshTimer=0;
   if(scanTimer)clearTimeout(scanTimer);scanTimer=0;
   if(delayedTimer)clearTimeout(delayedTimer);delayedTimer=0;
   watcher?.disconnect();watcher=null;
